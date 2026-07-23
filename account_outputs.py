@@ -429,9 +429,19 @@ def _chenyme_request(method, url, *, headers=None, json_body=None, multipart=Non
         kwargs["json"] = json_body
     if multipart is not None:
         kwargs["multipart"] = multipart
-    request = crequests.post if str(method).upper() == "POST" else crequests.get
+    verb = str(method or "GET").strip().upper() or "GET"
+    # curl_cffi 对 PATCH/DELETE 等走 request；POST 的 multipart 仍用专用 post
+    if verb == "POST":
+        request_fn = crequests.post
+    elif verb == "GET":
+        request_fn = crequests.get
+    elif hasattr(crequests, verb.lower()):
+        request_fn = getattr(crequests, verb.lower())
+    else:
+        def request_fn(target, **opts):
+            return crequests.request(verb, target, **opts)
     try:
-        return request(url, **kwargs)
+        return request_fn(url, **kwargs)
     except Exception as exc:
         raise RemoteTokenRequestError(f"chenyme 请求失败: {url}: {exc}") from exc
 
@@ -805,4 +815,452 @@ def add_token_to_grok2api_pools(raw_token, email="", log_callback=None):
             result["remote"]["ok"] = False
             result["remote"]["error"] = log_exception("写入 grok2api 远端池失败", exc, log_callback)
     return result
+
+
+# ---------------------------------------------------------------------------
+# chenyme/grok2api：上游 403 时自动禁用账号，避免坏号继续被调度
+# ---------------------------------------------------------------------------
+
+# 视为「权限/凭证类 403」的错误码与响应片段；命中后禁用该号
+_UPSTREAM_403_ERROR_MARKERS = (
+    "permission-denied",
+    "access to the chat endpoint is denied",
+    "update the permissions",
+    "correct credentials",
+)
+
+
+def _chenyme_admin_auth(log_callback=None):
+    """返回 (site_root, access_token)。"""
+    base = str(config.get("grok2api_remote_base", "") or "").strip()
+    root = get_grok2api_site_root(base)
+    if not root:
+        raise RemoteTokenRequestError("grok2api 远端未配置 base")
+    admin_user = str(config.get("grok2api_admin_username", "") or "admin").strip() or "admin"
+    admin_pass = str(config.get("grok2api_admin_password", "") or "").strip()
+    if not admin_pass:
+        raise RemoteTokenRequestError("禁用 403 账号需要配置 grok2api_admin_password")
+    access = login_chenyme_admin(root, admin_user, admin_pass, log_callback=log_callback)
+    return root, access
+
+
+def _chenyme_json(method, url, *, access_token, json_body=None, timeout=30):
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+    if json_body is not None:
+        headers["Content-Type"] = "application/json"
+    response = _chenyme_request(
+        method,
+        url,
+        headers=headers,
+        json_body=json_body,
+        timeout=timeout,
+    )
+    status = int(getattr(response, "status_code", 0) or 0)
+    body = str(getattr(response, "text", "") or "")
+    if not 200 <= status < 300:
+        raise RemoteTokenRequestError(f"chenyme 请求失败 {method} {url}: HTTP {status}: {body[:300]}")
+    if not body.strip():
+        return {}
+    try:
+        return response.json()
+    except Exception as exc:
+        raise RemoteTokenRequestError(f"chenyme 响应不是 JSON: {url}: {exc}") from exc
+
+
+def _response_looks_like_permission_403(audit_item, attempts=None):
+    """判断审计记录是否属于「聊天权限 403」，应禁用该号。"""
+    status = int(audit_item.get("statusCode") or 0)
+    if status != 403:
+        return False
+    chunks = [
+        str(audit_item.get("errorCode") or ""),
+        str(audit_item.get("error") or ""),
+        str(audit_item.get("message") or ""),
+    ]
+    for attempt in attempts or []:
+        if not isinstance(attempt, dict):
+            continue
+        chunks.append(str(attempt.get("responseBody") or ""))
+        chunks.append(str(attempt.get("upstreamStatus") or ""))
+        try:
+            if int(attempt.get("upstreamStatusCode") or 0) == 403:
+                chunks.append("permission-denied")
+        except Exception:
+            pass
+    blob = " ".join(chunks).lower()
+    # 无正文时：operation 为 responses/chat 且 status 403 也按权限失败处理
+    if any(marker in blob for marker in _UPSTREAM_403_ERROR_MARKERS):
+        return True
+    operation = str(audit_item.get("operation") or "").strip().lower()
+    return operation in {"responses", "chat", "completions", "messages"}
+
+
+def list_chenyme_request_audits(
+    *,
+    access_token=None,
+    root=None,
+    status_code=403,
+    page_size=50,
+    max_pages=20,
+    since_id=None,
+    log_callback=None,
+):
+    """分页拉取 request-audits。since_id 用于只处理更新的记录。"""
+    if not root or not access_token:
+        root, access_token = _chenyme_admin_auth(log_callback=log_callback)
+    items = []
+    page = 1
+    page_size = max(1, min(int(page_size or 50), 100))
+    max_pages = max(1, int(max_pages or 20))
+    while page <= max_pages:
+        params = [f"page={page}", f"pageSize={page_size}"]
+        if status_code is not None:
+            params.append(f"statusCode={int(status_code)}")
+        endpoint = f"{root}/api/admin/v1/request-audits?{'&'.join(params)}"
+        payload = _chenyme_json("GET", endpoint, access_token=access_token, timeout=30)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        batch = []
+        if isinstance(data, dict):
+            batch = data.get("items") or []
+        elif isinstance(payload, dict):
+            batch = payload.get("items") or []
+        if not isinstance(batch, list) or not batch:
+            break
+        stop = False
+        for item in batch:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "").strip()
+            if since_id is not None and item_id:
+                try:
+                    if int(item_id) <= int(since_id):
+                        stop = True
+                        break
+                except Exception:
+                    pass
+            items.append(item)
+        if stop or len(batch) < page_size:
+            break
+        page += 1
+    return items
+
+
+def get_chenyme_request_audit_detail(audit_id, *, access_token=None, root=None, log_callback=None):
+    if not root or not access_token:
+        root, access_token = _chenyme_admin_auth(log_callback=log_callback)
+    audit_id = str(audit_id or "").strip()
+    if not audit_id:
+        return None
+    endpoint = f"{root}/api/admin/v1/request-audits/{audit_id}"
+    payload = _chenyme_json("GET", endpoint, access_token=access_token, timeout=30)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    return data if isinstance(data, dict) else None
+
+
+def collect_chenyme_403_accounts(
+    *,
+    max_pages=10,
+    page_size=50,
+    since_id=None,
+    fetch_detail=True,
+    log_callback=None,
+):
+    """从审计中收集应禁用的账号 id/email。
+
+    返回:
+      {
+        "accounts": {account_id: {"id", "email", "provider", "audit_ids"}},
+        "latest_audit_id": str|None,
+        "scanned": int,
+      }
+    """
+    root, access = _chenyme_admin_auth(log_callback=log_callback)
+    audits = list_chenyme_request_audits(
+        access_token=access,
+        root=root,
+        status_code=403,
+        page_size=page_size,
+        max_pages=max_pages,
+        since_id=since_id,
+        log_callback=log_callback,
+    )
+    accounts = {}
+    latest_id = since_id
+    for item in audits:
+        audit_id = str(item.get("id") or "").strip()
+        if audit_id:
+            try:
+                if latest_id is None or int(audit_id) > int(latest_id):
+                    latest_id = audit_id
+            except Exception:
+                latest_id = audit_id or latest_id
+
+        attempts = None
+        # 列表项已能判定（responses/chat + 403）时跳过详情，加快扫描
+        if not _response_looks_like_permission_403(item, attempts):
+            if fetch_detail and audit_id:
+                try:
+                    detail = get_chenyme_request_audit_detail(
+                        audit_id, access_token=access, root=root, log_callback=log_callback
+                    )
+                    if isinstance(detail, dict):
+                        attempts = detail.get("attempts") or []
+                        if isinstance(detail.get("audit"), dict):
+                            merged = dict(detail["audit"])
+                            merged.update(item)
+                            for key, value in detail["audit"].items():
+                                if merged.get(key) in (None, "") and value not in (None, ""):
+                                    merged[key] = value
+                            item = merged
+                except Exception as exc:
+                    if log_callback:
+                        log_callback(f"[!] 读取审计详情失败 id={audit_id}: {exc}")
+            if not _response_looks_like_permission_403(item, attempts):
+                continue
+        account_id = str(item.get("accountId") or "").strip()
+        if not account_id:
+            continue
+        email = str(item.get("accountName") or item.get("email") or "").strip()
+        provider = str(item.get("provider") or "grok_build").strip() or "grok_build"
+        entry = accounts.setdefault(
+            account_id,
+            {
+                "id": account_id,
+                "email": email,
+                "provider": provider,
+                "audit_ids": [],
+                "status_code": int(item.get("statusCode") or 403),
+            },
+        )
+        if email and not entry.get("email"):
+            entry["email"] = email
+        if audit_id:
+            entry["audit_ids"].append(audit_id)
+
+    return {
+        "accounts": accounts,
+        "latest_audit_id": latest_id,
+        "scanned": len(audits),
+        "root": root,
+        "access_token": access,
+    }
+
+
+def set_chenyme_accounts_enabled(account_ids, enabled, *, provider="grok_build",
+                                 access_token=None, root=None, log_callback=None):
+    """批量启用/禁用账号。优先 PATCH /accounts/batch，失败则逐个 PATCH。
+
+    批量接口在号池混有已删除账号时会返回 accountPoolMismatch；此时回退逐个更新，
+    并把 404 视为可跳过（审计里的旧 accountId 可能已被清理）。
+    """
+    ids = [str(item).strip() for item in (account_ids or []) if str(item).strip()]
+    if not ids:
+        return {"updated": 0, "ids": [], "skipped_ids": []}
+    if not root or not access_token:
+        root, access_token = _chenyme_admin_auth(log_callback=log_callback)
+    provider = str(provider or "grok_build").strip() or "grok_build"
+    endpoint = f"{root}/api/admin/v1/accounts/batch"
+    try:
+        payload = _chenyme_json(
+            "PATCH",
+            endpoint,
+            access_token=access_token,
+            json_body={"ids": ids, "enabled": bool(enabled), "provider": provider},
+            timeout=60,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else {}
+        updated = int((data or {}).get("updated") or len(ids))
+        if log_callback:
+            action = "启用" if enabled else "禁用"
+            log_callback(f"[+] 已批量{action} {updated} 个账号 (provider={provider})")
+        return {"updated": updated, "ids": ids, "skipped_ids": [], "mode": "batch"}
+    except Exception as batch_exc:
+        if log_callback:
+            log_callback(f"[*] 批量更新失败，回退逐个 PATCH: {batch_exc}")
+        updated_ids = []
+        skipped_ids = []
+        for account_id in ids:
+            try:
+                _chenyme_json(
+                    "PATCH",
+                    f"{root}/api/admin/v1/accounts/{account_id}",
+                    access_token=access_token,
+                    json_body={"enabled": bool(enabled)},
+                    timeout=30,
+                )
+                updated_ids.append(account_id)
+            except Exception as exc:
+                message = str(exc)
+                if "HTTP 404" in message or "accountNotFound" in message:
+                    skipped_ids.append(account_id)
+                    if log_callback:
+                        log_callback(f"[*] 账号 {account_id} 已不存在，跳过")
+                    continue
+                if log_callback:
+                    log_callback(f"[!] 更新账号 {account_id} 失败: {exc}")
+        if log_callback:
+            action = "启用" if enabled else "禁用"
+            log_callback(
+                f"[+] 已逐个{action} {len(updated_ids)}/{len(ids)} 个账号"
+                + (f"，跳过 {len(skipped_ids)} 个不存在" if skipped_ids else "")
+            )
+        return {
+            "updated": len(updated_ids),
+            "ids": updated_ids,
+            "skipped_ids": skipped_ids,
+            "mode": "single",
+        }
+
+
+def disable_chenyme_accounts_on_403(
+    *,
+    max_pages=10,
+    page_size=50,
+    since_id=None,
+    dry_run=False,
+    fetch_detail=False,
+    log_callback=None,
+):
+    """扫描上游 403 审计，禁用对应账号，使后续请求自动换号。
+
+    grok2api 调度只使用 enabled=true 的账号；禁用后下一请求会选其他号。
+    注意：当前上游 403 在单次请求内通常不会自动重试（attemptCount=1），
+    因此「同请求内换号重试」需依赖 grok2api 服务端 routing；本函数保证坏号不再被选中。
+    """
+    logger = log_callback or (lambda message: None)
+    collected = collect_chenyme_403_accounts(
+        max_pages=max_pages,
+        page_size=page_size,
+        since_id=since_id,
+        fetch_detail=fetch_detail,
+        log_callback=log_callback,
+    )
+    accounts = collected.get("accounts") or {}
+    result = {
+        "scanned": collected.get("scanned", 0),
+        "matched": len(accounts),
+        "disabled": 0,
+        "disabled_ids": [],
+        "accounts": list(accounts.values()),
+        "latest_audit_id": collected.get("latest_audit_id"),
+        "dry_run": bool(dry_run),
+    }
+    if not accounts:
+        logger(
+            f"[*] 403 扫描完成: scanned={result['scanned']} matched=0 "
+            f"latest_id={result['latest_audit_id']}"
+        )
+        return result
+
+    # 按 provider 分组批量禁用
+    by_provider = {}
+    for account in accounts.values():
+        provider = str(account.get("provider") or "grok_build")
+        by_provider.setdefault(provider, []).append(account)
+
+    for provider, group in by_provider.items():
+        ids = [item["id"] for item in group]
+        labels = ", ".join(
+            f"{item.get('email') or item['id']}" for item in group[:8]
+        )
+        if len(group) > 8:
+            labels += f" ...(+{len(group) - 8})"
+        if dry_run:
+            logger(f"[dry-run] 将禁用 {len(ids)} 个 {provider} 账号: {labels}")
+            result["disabled_ids"].extend(ids)
+            continue
+        logger(f"[*] 禁用 {len(ids)} 个上游 403 账号 ({provider}): {labels}")
+        updated = set_chenyme_accounts_enabled(
+            ids,
+            False,
+            provider=provider,
+            access_token=collected.get("access_token"),
+            root=collected.get("root"),
+            log_callback=log_callback,
+        )
+        result["disabled"] += int(updated.get("updated") or 0)
+        result["disabled_ids"].extend(updated.get("ids") or [])
+
+    logger(
+        f"[*] 403 处理完成: scanned={result['scanned']} matched={result['matched']} "
+        f"disabled={result['disabled']} latest_id={result['latest_audit_id']}"
+    )
+    return result
+
+
+def watch_chenyme_403_and_disable(
+    *,
+    interval_sec=15,
+    max_pages=5,
+    page_size=50,
+    since_id=None,
+    dry_run=False,
+    fetch_detail=False,
+    stop_callback=None,
+    log_callback=None,
+):
+    """持续监控 request-audits：发现聊天 403 即禁用该号。
+
+    stop_callback: 返回 True 时退出循环。
+    """
+    logger = log_callback or (lambda message: None)
+    interval = max(3, int(interval_sec or 15))
+    cursor = since_id
+    # 首次运行：先定位当前最新 id，避免把历史 403 全部扫一遍（除非 since_id 显式为 0）
+    if cursor is None:
+        try:
+            root, access = _chenyme_admin_auth(log_callback=log_callback)
+            recent = list_chenyme_request_audits(
+                access_token=access,
+                root=root,
+                status_code=403,
+                page_size=1,
+                max_pages=1,
+                log_callback=log_callback,
+            )
+            if recent:
+                cursor = str(recent[0].get("id") or "") or None
+                logger(f"[*] 403 监控从最新审计之后开始: since_id={cursor}")
+            else:
+                logger("[*] 403 监控启动：暂无 403 审计")
+        except Exception as exc:
+            logger(f"[!] 403 监控初始化失败: {exc}")
+            raise
+
+    totals = {"cycles": 0, "disabled": 0, "matched": 0}
+    logger(
+        f"[*] 开始监控上游 403 并自动禁用账号: interval={interval}s dry_run={bool(dry_run)}"
+    )
+    while True:
+        if callable(stop_callback) and stop_callback():
+            logger("[*] 403 监控已停止")
+            break
+        totals["cycles"] += 1
+        try:
+            summary = disable_chenyme_accounts_on_403(
+                max_pages=max_pages,
+                page_size=page_size,
+                since_id=cursor,
+                dry_run=dry_run,
+                fetch_detail=fetch_detail,
+                log_callback=log_callback,
+            )
+            if summary.get("latest_audit_id"):
+                cursor = summary["latest_audit_id"]
+            totals["disabled"] += int(summary.get("disabled") or 0)
+            totals["matched"] += int(summary.get("matched") or 0)
+        except Exception as exc:
+            logger(f"[!] 403 监控本轮失败: {exc}")
+        # 可中断 sleep
+        slept = 0
+        while slept < interval:
+            if callable(stop_callback) and stop_callback():
+                logger("[*] 403 监控已停止")
+                return {**totals, "since_id": cursor}
+            time.sleep(min(1, interval - slept))
+            slept += 1
+    return {**totals, "since_id": cursor}
 

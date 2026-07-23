@@ -1200,6 +1200,100 @@ def main_cli():
     run_registration_cli(count)
 
 
+def _parse_cli_flag(argv, name, default=None, cast=str):
+    """解析 --name value 或 --name=value；布尔开关无值时为 True。"""
+    prefix = f"--{name}"
+    for index, raw in enumerate(list(argv or [])):
+        if raw == prefix:
+            if cast is bool:
+                return True
+            if index + 1 >= len(argv):
+                raise ConfigError(f"参数 {prefix} 缺少值")
+            return cast(argv[index + 1])
+        if raw.startswith(prefix + "="):
+            value = raw.split("=", 1)[1]
+            if cast is bool:
+                return str(value).strip().lower() in {"1", "true", "yes", "on"}
+            return cast(value)
+    return default
+
+
+def run_disable_403_cli(argv):
+    """一次性扫描 request-audits 中的上游 403 并禁用对应账号。"""
+    try:
+        load_config()
+    except ConfigError as exc:
+        cli_log(f"[!] {exc}")
+        return 1
+    _bind_account_outputs()
+    dry_run = bool(_parse_cli_flag(argv, "dry-run", False, bool)) or "--dry-run" in argv
+    max_pages = int(_parse_cli_flag(argv, "max-pages", 20, int) or 20)
+    since_raw = _parse_cli_flag(argv, "since-id", None, str)
+    since_id = None if since_raw in (None, "") else str(since_raw)
+    # since-id=0 表示从最早开始扫历史
+    if since_id == "0":
+        since_id = 0
+    try:
+        summary = _account_outputs.disable_chenyme_accounts_on_403(
+            max_pages=max_pages,
+            since_id=since_id,
+            dry_run=dry_run,
+            log_callback=cli_log,
+        )
+    except Exception as exc:
+        log_exception("禁用 403 账号失败", exc, cli_log)
+        return 1
+    cli_log(
+        f"[*] disable-403 结束: scanned={summary.get('scanned')} matched={summary.get('matched')} "
+        f"disabled={summary.get('disabled')} dry_run={summary.get('dry_run')}"
+    )
+    return 0
+
+
+def run_watch_403_cli(argv):
+    """持续监控上游 403，自动禁用坏号，后续请求由 grok2api 换号。"""
+    try:
+        load_config()
+    except ConfigError as exc:
+        cli_log(f"[!] {exc}")
+        return 1
+    _bind_account_outputs()
+    dry_run = bool(_parse_cli_flag(argv, "dry-run", False, bool)) or "--dry-run" in argv
+    interval = int(_parse_cli_flag(argv, "interval", 15, int) or 15)
+    max_pages = int(_parse_cli_flag(argv, "max-pages", 5, int) or 5)
+    since_raw = _parse_cli_flag(argv, "since-id", None, str)
+    since_id = None if since_raw in (None, "") else str(since_raw)
+    if since_id == "0":
+        since_id = 0
+    stop = {"flag": False}
+
+    def _stop():
+        return bool(stop["flag"])
+
+    cli_log("[*] watch-403：发现聊天上游 403 将禁用该号；Ctrl+C 停止")
+    try:
+        summary = _account_outputs.watch_chenyme_403_and_disable(
+            interval_sec=interval,
+            max_pages=max_pages,
+            since_id=since_id,
+            dry_run=dry_run,
+            stop_callback=_stop,
+            log_callback=cli_log,
+        )
+    except KeyboardInterrupt:
+        stop["flag"] = True
+        cli_log("[!] 已收到中断，正在退出监控…")
+        return 0
+    except Exception as exc:
+        log_exception("watch-403 失败", exc, cli_log)
+        return 1
+    cli_log(
+        f"[*] watch-403 结束: cycles={summary.get('cycles')} matched={summary.get('matched')} "
+        f"disabled={summary.get('disabled')} since_id={summary.get('since_id')}"
+    )
+    return 0
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1].strip().lower() == "retry-pending":
         if len(sys.argv) < 3:
@@ -1217,6 +1311,10 @@ def main():
         except Exception as exc:
             log_exception("pending 恢复失败", exc, cli_log)
         return
+    if len(sys.argv) > 1 and sys.argv[1].strip().lower() in ("disable-403", "disable_403"):
+        raise SystemExit(run_disable_403_cli(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1].strip().lower() in ("watch-403", "watch_403"):
+        raise SystemExit(run_watch_403_cli(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1].strip().lower() in ("start", "cli", "--cli"):
         main_cli()
         return
